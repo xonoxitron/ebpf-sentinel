@@ -155,7 +155,11 @@ Reproduce locally: `make bench`
 rustup toolchain install nightly
 rustup component add --toolchain nightly rust-src clippy
 rustup toolchain install stable --component rustfmt
-cargo install bpf-linker
+
+# bpf-linker (prebuilt musl binary — recommended by aya-rs/bpf-linker)
+curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+  | tar --zstd -x -C "$HOME/.cargo/bin"
+# or: cargo binstall bpf-linker
 
 # System (Debian/Ubuntu)
 sudo apt-get install -y clang llvm libelf-dev

@@ -42,11 +42,15 @@ jobs:
           key: ${{ runner.os }}-bpf-linker-v2-${{ steps.rustc-ver.outputs.ver }}
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev zstd
 
       - name: Install bpf-linker
         if: steps.cache-bpf-linker.outputs.cache-hit != 'true'
-        run: cargo install bpf-linker
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | tar --zstd -x -C "$HOME/.cargo/bin"
+          bpf-linker --version
 
       - name: Build release
         run: cargo build --release -p sentinel --bin sentinel --bin grpc-ingest
@@ -93,11 +97,15 @@ jobs:
           key: ${{ runner.os }}-bpf-linker-v2-${{ steps.rustc-ver.outputs.ver }}
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev jq
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev jq zstd
 
       - name: Install bpf-linker
         if: steps.cache-bpf-linker.outputs.cache-hit != 'true'
-        run: cargo install bpf-linker
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/latest/download/bpf-linker-x86_64-unknown-linux-musl.tar.zst \
+            | tar --zstd -x -C "$HOME/.cargo/bin"
+          bpf-linker --version
 
       - name: Integration tests (userspace)
         run: cargo test --release -p sentinel --test integration
