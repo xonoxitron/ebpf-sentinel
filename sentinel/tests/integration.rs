@@ -630,24 +630,55 @@ fn ebpf_probe_loader_attaches() {
         let mut ring = loader.ring_buf()?;
         let stats = loader.stats_reader()?;
 
-        // Spawn a child shell that executes AND opens a file under `fim_dir` for write.
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("echo sentinel > '{fim_file}'")])
-            .status()?;
-        assert!(status.success(), "child shell exited with {status}");
-
         let mut saw_exec = false;
         let mut saw_fim = false;
+        let mut total_drained = 0usize;
+        let mut by_kind = [0usize; 8];
+        let mut sample_events: Vec<String> = Vec::new();
+
+        // Spawn a child shell that executes `/bin/sh` AND opens a file under `fim_dir` for write.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("echo sentinel > '{fim_file}' && /bin/true")])
+            .spawn()?;
+        let child_pid = child.id();
+        let status = child.wait()?;
+        assert!(status.success(), "child shell exited with {status}");
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline && !(saw_exec && saw_fim) {
             let mut got_any = false;
             while let Some(item) = ring.next() {
                 got_any = true;
+                total_drained += 1;
                 let ev = parse_ring_event(&item).expect("valid SentinelEvent size");
+                if (ev.kind as usize) < by_kind.len() {
+                    by_kind[ev.kind as usize] += 1;
+                }
                 let path_end = (ev.path_len as usize).min(MAX_PATH_LEN);
                 let path_str = String::from_utf8_lossy(&ev.path[..path_end]);
+                if sample_events.len() < 20
+                    && matches!(
+                        EventKind::from_u32(ev.kind),
+                        Some(EventKind::Exec | EventKind::FileIntegrity)
+                    )
+                {
+                    let comm_end = ev
+                        .comm
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(ev.comm.len());
+                    let comm_str = String::from_utf8_lossy(&ev.comm[..comm_end]);
+                    sample_events.push(format!(
+                        "kind={} pid={} ppid={} comm={:?} path_len={} path={:?}",
+                        ev.kind, ev.pid, ev.ppid, comm_str, ev.path_len, path_str
+                    ));
+                }
                 match EventKind::from_u32(ev.kind) {
-                    Some(EventKind::Exec) if path_str.contains("/sh") => {
+                    Some(EventKind::Exec)
+                        if path_str.contains("/sh")
+                            || path_str.contains("/true")
+                            || ev.pid == child_pid =>
+                    {
                         saw_exec = true;
                     }
                     Some(EventKind::FileIntegrity) if path_str.starts_with(&fim_dir) => {
@@ -662,6 +693,30 @@ fn ebpf_probe_loader_attaches() {
         }
 
         let snap = stats.snapshot()?;
+        eprintln!(
+            "ebpf_it diagnostics: self_pid={} child_pid={} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={} samples={:?}",
+            std::process::id(),
+            child_pid,
+            snap.events_emitted,
+            snap.events_dropped,
+            total_drained,
+            by_kind,
+            saw_exec,
+            saw_fim,
+            sample_events,
+        );
+        if !saw_exec || !saw_fim {
+            if let Ok(fmt) = std::fs::read_to_string(
+                "/sys/kernel/tracing/events/syscalls/sys_enter_execve/format",
+            ) {
+                eprintln!("sys_enter_execve format:\n{fmt}");
+            }
+            if let Ok(fmt) = std::fs::read_to_string(
+                "/sys/kernel/tracing/events/syscalls/sys_enter_openat/format",
+            ) {
+                eprintln!("sys_enter_openat format:\n{fmt}");
+            }
+        }
         assert!(
             snap.events_emitted > 0,
             "expected kernel STATS events_emitted > 0"

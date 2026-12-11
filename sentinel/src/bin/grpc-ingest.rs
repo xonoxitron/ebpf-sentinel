@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio_stream::StreamExt;
 use tonic::{transport::Server, Request, Response, Status, Streaming};
 
+#[allow(clippy::all)]
 pub mod pb {
     tonic::include_proto!("sentinel.v1");
 }

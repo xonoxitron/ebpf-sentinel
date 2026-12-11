@@ -10,6 +10,7 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use crate::event::{Alert, EnrichedEvent, MitreAttack, TriageOutcome};
 use crate::sinks::EventSink;
 
+#[allow(clippy::all)]
 pub mod pb {
     tonic::include_proto!("sentinel.v1");
 }
