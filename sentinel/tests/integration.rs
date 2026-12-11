@@ -620,6 +620,9 @@ fn ebpf_probe_loader_attaches() {
     let _ = std::fs::create_dir_all(&fim_dir);
 
     let run_result: anyhow::Result<()> = (|| {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .try_init();
+
         let mut loader = ProbeLoader::load_unattached()?;
         let loaded = loader.populate_monitored_paths(std::slice::from_ref(&fim_dir))?;
         assert_eq!(loaded, 1);
@@ -634,7 +637,7 @@ fn ebpf_probe_loader_attaches() {
         let mut saw_fim = false;
         let mut total_drained = 0usize;
         let mut by_kind = [0usize; 8];
-        let mut sample_events: Vec<String> = Vec::new();
+        let mut all_events: Vec<String> = Vec::new();
 
         // Spawn a child shell that executes `/bin/sh` AND opens a file under `fim_dir` for write.
         let mut child = std::process::Command::new("/bin/sh")
@@ -656,21 +659,16 @@ fn ebpf_probe_loader_attaches() {
                 }
                 let path_end = (ev.path_len as usize).min(MAX_PATH_LEN);
                 let path_str = String::from_utf8_lossy(&ev.path[..path_end]);
-                if sample_events.len() < 20
-                    && matches!(
-                        EventKind::from_u32(ev.kind),
-                        Some(EventKind::Exec | EventKind::FileIntegrity)
-                    )
-                {
+                if all_events.len() < 40 {
                     let comm_end = ev
                         .comm
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(ev.comm.len());
                     let comm_str = String::from_utf8_lossy(&ev.comm[..comm_end]);
-                    sample_events.push(format!(
-                        "kind={} pid={} ppid={} comm={:?} path_len={} path={:?}",
-                        ev.kind, ev.pid, ev.ppid, comm_str, ev.path_len, path_str
+                    all_events.push(format!(
+                        "kind={} pid={} ppid={} flags=0x{:x} comm={:?} path_len={} path={:?}",
+                        ev.kind, ev.pid, ev.ppid, ev.flags, comm_str, ev.path_len, path_str
                     ));
                 }
                 match EventKind::from_u32(ev.kind) {
@@ -694,7 +692,7 @@ fn ebpf_probe_loader_attaches() {
 
         let snap = stats.snapshot()?;
         eprintln!(
-            "ebpf_it diagnostics: self_pid={} child_pid={} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={} samples={:?}",
+            "ebpf_it diagnostics: self_pid={} child_pid={} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={}",
             std::process::id(),
             child_pid,
             snap.events_emitted,
@@ -703,18 +701,15 @@ fn ebpf_probe_loader_attaches() {
             by_kind,
             saw_exec,
             saw_fim,
-            sample_events,
         );
+        for line in &all_events {
+            eprintln!("  ev: {line}");
+        }
         if !saw_exec || !saw_fim {
             if let Ok(fmt) = std::fs::read_to_string(
-                "/sys/kernel/tracing/events/syscalls/sys_enter_execve/format",
+                "/sys/kernel/tracing/events/sched/sched_process_fork/format",
             ) {
-                eprintln!("sys_enter_execve format:\n{fmt}");
-            }
-            if let Ok(fmt) = std::fs::read_to_string(
-                "/sys/kernel/tracing/events/syscalls/sys_enter_openat/format",
-            ) {
-                eprintln!("sys_enter_openat format:\n{fmt}");
+                eprintln!("sched_process_fork format:\n{fmt}");
             }
         }
         assert!(
