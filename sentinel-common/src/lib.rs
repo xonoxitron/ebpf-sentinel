@@ -108,7 +108,13 @@ pub struct FilterConfig {
     pub monitored_count: u32,
     /// Bitflags (`CFG_*`).
     pub flags: u32,
-    pub _pad: u32,
+    /// Byte offset of `child_pid` in `sched/sched_process_fork` tracepoint context
+    /// (`44` on Linux 5.8–6.11; `20` on Linux ≥ 6.12 after `__data_loc` comm fields).
+    /// `0` falls back to `44`.
+    pub fork_child_pid_offset: u16,
+    /// Byte offset of `pid` in `sched/sched_process_exec` tracepoint context (default `12`).
+    /// `0` falls back to `12`.
+    pub exec_pid_offset: u16,
 }
 
 /// Filter out non-IP (`AF_UNIX`, `AF_NETLINK`, etc.) `connect` syscalls in-kernel.
@@ -190,6 +196,8 @@ pub const AF_INET6: u8 = 10;
 const _: () = {
     assert!(core::mem::size_of::<ProcessNode>() == 4 + 4 + MAX_COMM_LEN);
     assert!(core::mem::size_of::<FilterConfig>() == 16);
+    assert!(core::mem::offset_of!(FilterConfig, fork_child_pid_offset) == 12);
+    assert!(core::mem::offset_of!(FilterConfig, exec_pid_offset) == 14);
     assert!(core::mem::size_of::<KernelStats>() == 16);
     assert!(
         core::mem::size_of::<SentinelEvent>()

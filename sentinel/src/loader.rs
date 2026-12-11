@@ -310,19 +310,37 @@ impl ProbeLoader {
             flags |= CFG_FILTER_READONLY_OPEN;
         }
 
+        let fork_child_pid_offset =
+            detect_tracepoint_field_offset("sched", "sched_process_fork", "child_pid", 44);
+        if !matches!(fork_child_pid_offset, 20 | 44) {
+            log::warn!(
+                "unexpected sched/sched_process_fork child_pid offset={fork_child_pid_offset}; falling back to legacy 44"
+            );
+        }
+        let exec_pid_offset =
+            detect_tracepoint_field_offset("sched", "sched_process_exec", "pid", 12);
+        if exec_pid_offset != 12 {
+            log::warn!(
+                "unexpected sched/sched_process_exec pid offset={exec_pid_offset}; expected 12"
+            );
+        }
+
         let cfg = FilterConfig {
             self_pid: std::process::id(),
             monitored_count: monitored_count.min(MAX_MONITORED_PATHS as u32),
             flags,
-            _pad: 0,
+            fork_child_pid_offset,
+            exec_pid_offset,
         };
         map.set(0, cfg, 0)?;
         log::info!(
-            "configured kernel filter: self_pid={} monitored_paths={} filter_non_ip_connect={} filter_readonly_open={}",
+            "configured kernel filter: self_pid={} monitored_paths={} filter_non_ip_connect={} filter_readonly_open={} fork_child_pid_offset={} exec_pid_offset={}",
             cfg.self_pid,
             cfg.monitored_count,
             filter_non_ip_connect,
-            filter_readonly_open
+            filter_readonly_open,
+            cfg.fork_child_pid_offset,
+            cfg.exec_pid_offset,
         );
         Ok(())
     }
@@ -390,6 +408,62 @@ pub fn ensure_btf_available() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+fn detect_tracepoint_field_offset(
+    category: &str,
+    name: &str,
+    field_name: &str,
+    default: u16,
+) -> u16 {
+    for base in [
+        "/sys/kernel/tracing/events",
+        "/sys/kernel/debug/tracing/events",
+    ] {
+        let path = Path::new(base).join(category).join(name).join("format");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(off) = parse_tracepoint_field_offset(&text, field_name) {
+                return off;
+            }
+        }
+    }
+    default
+}
+
+/// Parse `offset:<N>` for an exact tracepoint field name from a tracefs `format` file.
+///
+/// Example lines:
+/// - `field:pid_t child_pid; offset:20; size:4; signed:1;`
+/// - `field:char parent_comm[16]; offset:8; size:16; signed:0;`
+pub(crate) fn parse_tracepoint_field_offset(format_text: &str, field_name: &str) -> Option<u16> {
+    for line in format_text.lines() {
+        let mut decl: Option<&str> = None;
+        let mut offset: Option<u16> = None;
+        for part in line.split(';') {
+            let trimmed = part.trim();
+            if let Some(rest) = trimmed.strip_prefix("field:") {
+                decl = Some(rest.trim());
+            } else if let Some(rest) = trimmed.strip_prefix("offset:") {
+                offset = rest.trim().parse::<u16>().ok();
+            }
+        }
+        let (Some(decl), Some(off)) = (decl, offset) else {
+            continue;
+        };
+        // Last whitespace-separated token in `field:` is `<name>` or `<name>[N]` or `*<name>`.
+        let Some(last_tok) = decl.split_whitespace().last() else {
+            continue;
+        };
+        let ident = last_tok
+            .trim_start_matches('*')
+            .split('[')
+            .next()
+            .unwrap_or("");
+        if ident == field_name {
+            return Some(off);
+        }
+    }
+    None
 }
 
 fn log_kernel_info() {
@@ -462,5 +536,61 @@ mod tests {
         assert_eq!(parse_ppid_str("1234 (proc)"), None);
         assert_eq!(parse_ppid_str("1234 (proc) S"), None);
         assert_eq!(parse_ppid_str(""), None);
+    }
+
+    #[test]
+    fn parse_tracepoint_field_offset_supports_legacy_and_dataloc_sched_fork() {
+        let linux_6_8 = "\
+name: sched_process_fork
+ID: 312
+format:
+\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
+\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+
+\tfield:char parent_comm[16];\toffset:8;\tsize:16;\tsigned:0;
+\tfield:pid_t parent_pid;\toffset:24;\tsize:4;\tsigned:1;
+\tfield:char child_comm[16];\toffset:28;\tsize:16;\tsigned:0;
+\tfield:pid_t child_pid;\toffset:44;\tsize:4;\tsigned:1;
+";
+        assert_eq!(
+            parse_tracepoint_field_offset(linux_6_8, "child_pid"),
+            Some(44)
+        );
+        assert_eq!(
+            parse_tracepoint_field_offset(linux_6_8, "parent_comm"),
+            Some(8)
+        );
+
+        let linux_7_0 = "\
+name: sched_process_fork
+ID: 304
+format:
+\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
+\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+
+\tfield:__data_loc char[] parent_comm;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t parent_pid;\toffset:12;\tsize:4;\tsigned:1;
+\tfield:__data_loc char[] child_comm;\toffset:16;\tsize:4;\tsigned:0;
+\tfield:pid_t child_pid;\toffset:20;\tsize:4;\tsigned:1;
+";
+        assert_eq!(
+            parse_tracepoint_field_offset(linux_7_0, "child_pid"),
+            Some(20)
+        );
+
+        let sched_exec = "\
+name: sched_process_exec
+format:
+\tfield:int common_pid;\toffset:4;\tsize:4;\tsigned:1;
+\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t pid;\toffset:12;\tsize:4;\tsigned:1;
+\tfield:pid_t old_pid;\toffset:16;\tsize:4;\tsigned:1;
+";
+        assert_eq!(parse_tracepoint_field_offset(sched_exec, "pid"), Some(12));
+        assert_eq!(
+            parse_tracepoint_field_offset(sched_exec, "old_pid"),
+            Some(16)
+        );
+        assert_eq!(parse_tracepoint_field_offset(sched_exec, "missing"), None);
     }
 }

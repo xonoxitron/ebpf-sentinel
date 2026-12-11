@@ -11,12 +11,13 @@ use sentinel_common::{
 };
 
 use crate::helpers::{
-    cfg_flags, cfg_monitored_count, copy_u8x128_aligned, current_pid, current_pid_tgid,
-    filter_config, is_self_pid, lookup_ppid, read_at, read_comm, read_uid_gid, read_user_path_into,
-    remove_process, reserve_event, stage_path_and_check_fim, upsert_process,
+    cfg_flags, cfg_fork_child_pid_offset, cfg_monitored_count, copy_u8x128_aligned, current_pid,
+    current_pid_tgid, filter_config, is_self_pid, lookup_ppid, read_at, read_comm, read_uid_gid,
+    read_user_path_into, remove_process, reserve_event, stage_path_and_check_fim, upsert_process,
 };
 use crate::tracepoint_offsets::{
-    SCHED_PROCESS_EXEC_PID, SCHED_PROCESS_FORK_ARGS, SYS_ENTER_CLONE3_SIZE, SYS_ENTER_CLONE3_UARGS,
+    SCHED_PROCESS_EXEC_PID, SCHED_PROCESS_FORK_CHILD_PID_DATALOC,
+    SCHED_PROCESS_FORK_CHILD_PID_LEGACY, SYS_ENTER_CLONE3_SIZE, SYS_ENTER_CLONE3_UARGS,
     SYS_ENTER_CLONE_FLAGS, SYS_ENTER_CONNECT_ADDR, SYS_ENTER_CONNECT_ADDRLEN,
     SYS_ENTER_EXECVEAT_FILENAME, SYS_ENTER_EXECVEAT_FLAGS, SYS_ENTER_EXECVE_FILENAME,
     SYS_ENTER_OPENAT2_FILENAME, SYS_ENTER_OPENAT2_HOW, SYS_ENTER_OPENAT2_SIZE,
@@ -36,15 +37,6 @@ const OPEN_HOW_SIZE_VER0: u64 = 24;
 const OPEN_HOW_SIZE_MAX: u64 = 4096;
 const SOCKADDR_MAX_LEN: i32 = 128;
 const AF_MAX: u16 = 46;
-
-/// Contiguous payload of `struct trace_event_raw_sched_process_fork` starting at offset 8.
-#[repr(C)]
-struct ForkArgs {
-    parent_comm: [u8; MAX_COMM_LEN],
-    parent_pid: i32,
-    child_comm: [u8; MAX_COMM_LEN],
-    child_pid: i32,
-}
 
 #[tracepoint(category = "syscalls", name = "sys_enter_execve")]
 pub fn sys_enter_execve(ctx: TracePointContext) -> u32 {
@@ -455,17 +447,26 @@ fn try_fork(ctx: TracePointContext) -> Result<(), ()> {
         return Ok(());
     }
 
-    let args: ForkArgs = read_at(&ctx, SCHED_PROCESS_FORK_ARGS)?;
-    if args.child_pid <= 0 {
+    // Constant-offset branch satisfies the BPF verifier (no variable PTR_TO_CTX arithmetic)
+    // while supporting both Linux 5.8–6.11 (fixed comm arrays, offset 44) and Linux >= 6.12
+    // (__data_loc comm strings, offset 20).
+    let child_pid: i32 = match cfg_fork_child_pid_offset(cfg) {
+        20 => read_at(&ctx, SCHED_PROCESS_FORK_CHILD_PID_DATALOC)?,
+        _ => read_at(&ctx, SCHED_PROCESS_FORK_CHILD_PID_LEGACY)?,
+    };
+    if child_pid <= 0 {
         return Ok(());
     }
-    let child_u32 = args.child_pid as u32;
+    let child_u32 = child_pid as u32;
     if is_self_pid(cfg, child_u32) {
         return Ok(());
     }
 
+    // `sched_process_fork` fires in the parent task right after copy_process(), when
+    // `child->comm` is an exact copy of `parent->comm` (`bpf_get_current_comm()`).
+    let comm = read_comm();
     let (uid, gid) = read_uid_gid();
-    upsert_process(child_u32, parent_tgid, &args.child_comm, uid);
+    upsert_process(child_u32, parent_tgid, &comm, uid);
 
     if let Some(entry) = reserve_event(
         EventKind::ProcessFork,
@@ -473,7 +474,7 @@ fn try_fork(ctx: TracePointContext) -> Result<(), ()> {
         parent_tgid,
         uid,
         gid,
-        &args.parent_comm,
+        &comm,
         0,
         true,
     ) {

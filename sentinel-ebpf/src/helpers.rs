@@ -56,6 +56,14 @@ pub fn cfg_monitored_count(cfg: Option<&FilterConfig>) -> u32 {
 }
 
 #[inline(always)]
+pub fn cfg_fork_child_pid_offset(cfg: Option<&FilterConfig>) -> u16 {
+    match cfg {
+        Some(c) if c.fork_child_pid_offset != 0 => c.fork_child_pid_offset,
+        _ => 44,
+    }
+}
+
+#[inline(always)]
 pub fn lookup_ppid(pid: u32) -> u32 {
     unsafe {
         if let Some(node) = PROCESS_TREE.get(&pid) {

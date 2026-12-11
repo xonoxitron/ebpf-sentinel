@@ -616,7 +616,6 @@ fn ebpf_probe_loader_attaches() {
     // Exercise the exact race-free production startup sequence:
     // load_unattached -> populate_monitored_paths -> configure_filter -> seed_process_tree -> attach_all
     let fim_dir = format!("/tmp/sentinel-ebpf-it-{}", std::process::id());
-    let fim_file = format!("{fim_dir}/probe-test.txt");
     let _ = std::fs::create_dir_all(&fim_dir);
 
     let run_result: anyhow::Result<()> = (|| {
@@ -635,20 +634,39 @@ fn ebpf_probe_loader_attaches() {
 
         let mut saw_exec = false;
         let mut saw_fim = false;
+        let mut saw_fork = false;
+        let mut saw_fim_per_child = [false; 3];
         let mut total_drained = 0usize;
         let mut by_kind = [0usize; 8];
         let mut all_events: Vec<String> = Vec::new();
 
-        // Spawn a child shell that executes `/bin/sh` AND opens a file under `fim_dir` for write.
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("echo sentinel > '{fim_file}' && /bin/true")])
-            .spawn()?;
-        let child_pid = child.id();
-        let status = child.wait()?;
-        assert!(status.success(), "child shell exited with {status}");
+        // Spawn child shells across CPU 0 and CPU 1 (and after a short settle) so we also
+        // diagnose any per-CPU vs timing sensitivity on modern kernels.
+        let mut child_pids = Vec::new();
+        for (idx, cpu_arg) in [(0, Some("0")), (1, Some("1")), (2, None)] {
+            if idx == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let target_file = format!("{fim_dir}/probe-test-{idx}.txt");
+            let script = format!("echo sentinel > '{target_file}' && /bin/true");
+            let mut cmd = if let Some(cpu) = cpu_arg {
+                let mut c = std::process::Command::new("taskset");
+                c.args(["-c", cpu, "/bin/sh", "-c", &script]);
+                c
+            } else {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.args(["-c", &script]);
+                c
+            };
+            let mut child = cmd.spawn()?;
+            child_pids.push(child.id());
+            let status = child.wait()?;
+            assert!(status.success(), "child {idx} exited with {status}");
+        }
+        let child_pid = child_pids[0];
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && !(saw_exec && saw_fim) {
+        while std::time::Instant::now() < deadline && !(saw_exec && saw_fim && saw_fork) {
             let mut got_any = false;
             while let Some(item) = ring.next() {
                 got_any = true;
@@ -659,7 +677,7 @@ fn ebpf_probe_loader_attaches() {
                 }
                 let path_end = (ev.path_len as usize).min(MAX_PATH_LEN);
                 let path_str = String::from_utf8_lossy(&ev.path[..path_end]);
-                if all_events.len() < 40 {
+                if all_events.len() < 80 {
                     let comm_end = ev
                         .comm
                         .iter()
@@ -675,12 +693,21 @@ fn ebpf_probe_loader_attaches() {
                     Some(EventKind::Exec)
                         if path_str.contains("/sh")
                             || path_str.contains("/true")
-                            || ev.pid == child_pid =>
+                            || path_str.contains("taskset")
+                            || child_pids.contains(&ev.pid) =>
                     {
                         saw_exec = true;
                     }
                     Some(EventKind::FileIntegrity) if path_str.starts_with(&fim_dir) => {
                         saw_fim = true;
+                        for (i, slot) in saw_fim_per_child.iter_mut().enumerate() {
+                            if path_str.contains(&format!("probe-test-{i}.txt")) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    Some(EventKind::ProcessFork) => {
+                        saw_fork = true;
                     }
                     _ => {}
                 }
@@ -692,31 +719,36 @@ fn ebpf_probe_loader_attaches() {
 
         let snap = stats.snapshot()?;
         eprintln!(
-            "ebpf_it diagnostics: self_pid={} child_pid={} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={}",
+            "ebpf_it diagnostics: self_pid={} child_pids={:?} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={} saw_fim_per_child={:?} saw_fork={}",
             std::process::id(),
-            child_pid,
+            child_pids,
             snap.events_emitted,
             snap.events_dropped,
             total_drained,
             by_kind,
             saw_exec,
             saw_fim,
+            saw_fim_per_child,
+            saw_fork,
         );
         for line in &all_events {
             eprintln!("  ev: {line}");
         }
         if !saw_exec || !saw_fim {
-            if let Ok(fmt) = std::fs::read_to_string(
-                "/sys/kernel/tracing/events/sched/sched_process_fork/format",
-            ) {
-                eprintln!("sched_process_fork format:\n{fmt}");
+            if let Ok(out) = std::process::Command::new("dmesg").args(["-T"]).output() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let tail: Vec<&str> = s.lines().rev().take(20).collect();
+                eprintln!("dmesg tail:");
+                for l in tail.into_iter().rev() {
+                    eprintln!("  {l}");
+                }
             }
         }
         assert!(
             snap.events_emitted > 0,
             "expected kernel STATS events_emitted > 0"
         );
-        assert!(saw_exec, "expected live Exec event from child /bin/sh");
+        assert!(saw_exec, "expected live Exec event from child {child_pid}");
         assert!(
             saw_fim,
             "expected live FileIntegrity event from write under {fim_dir}"
