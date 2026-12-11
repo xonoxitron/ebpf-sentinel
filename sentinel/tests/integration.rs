@@ -632,41 +632,44 @@ fn ebpf_probe_loader_attaches() {
         let mut ring = loader.ring_buf()?;
         let stats = loader.stats_reader()?;
 
-        let mut saw_exec = false;
-        let mut saw_fim = false;
-        let mut saw_fork = false;
-        let mut saw_fim_per_child = [false; 3];
+        let online_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let test_cpus: Vec<usize> = if online_cpus >= 2 {
+            vec![0, 1]
+        } else {
+            vec![0]
+        };
+
+        // Spawn a shell pinned to CPU 0 and (on multi-core hosts) CPU 1 to verify that every
+        // online core captures Exec, LPM-trie FileIntegrity, and ProcessFork with valid PPID.
+        let mut child_pids = Vec::new();
+        for &cpu in &test_cpus {
+            let target_file = format!("{fim_dir}/probe-cpu{cpu}.txt");
+            let script = format!("echo sentinel > '{target_file}' && /bin/true");
+            let mut child = std::process::Command::new("taskset")
+                .args(["-c", &cpu.to_string(), "/bin/sh", "-c", &script])
+                .spawn()?;
+            child_pids.push((cpu, child.id()));
+            let status = child.wait()?;
+            assert!(status.success(), "child on cpu {cpu} exited with {status}");
+        }
+
+        let mut saw_exec_cpu = vec![false; test_cpus.len()];
+        let mut saw_fim_cpu = vec![false; test_cpus.len()];
+        let mut saw_fork_with_ppid = false;
         let mut total_drained = 0usize;
         let mut by_kind = [0usize; 8];
-        let mut all_events: Vec<String> = Vec::new();
+        let mut recent_events: Vec<String> = Vec::new();
 
-        // Spawn child shells across CPU 0 and CPU 1 (and after a short settle) so we also
-        // diagnose any per-CPU vs timing sensitivity on modern kernels.
-        let mut child_pids = Vec::new();
-        for (idx, cpu_arg) in [(0, Some("0")), (1, Some("1")), (2, None)] {
-            if idx == 2 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            let target_file = format!("{fim_dir}/probe-test-{idx}.txt");
-            let script = format!("echo sentinel > '{target_file}' && /bin/true");
-            let mut cmd = if let Some(cpu) = cpu_arg {
-                let mut c = std::process::Command::new("taskset");
-                c.args(["-c", cpu, "/bin/sh", "-c", &script]);
-                c
-            } else {
-                let mut c = std::process::Command::new("/bin/sh");
-                c.args(["-c", &script]);
-                c
-            };
-            let mut child = cmd.spawn()?;
-            child_pids.push(child.id());
-            let status = child.wait()?;
-            assert!(status.success(), "child {idx} exited with {status}");
-        }
-        let child_pid = child_pids[0];
+        let all_satisfied = |execs: &[bool], fims: &[bool], fork: bool| {
+            execs.iter().all(|&b| b) && fims.iter().all(|&b| b) && fork
+        };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && !(saw_exec && saw_fim && saw_fork) {
+        while std::time::Instant::now() < deadline
+            && !all_satisfied(&saw_exec_cpu, &saw_fim_cpu, saw_fork_with_ppid)
+        {
             let mut got_any = false;
             while let Some(item) = ring.next() {
                 got_any = true;
@@ -677,37 +680,37 @@ fn ebpf_probe_loader_attaches() {
                 }
                 let path_end = (ev.path_len as usize).min(MAX_PATH_LEN);
                 let path_str = String::from_utf8_lossy(&ev.path[..path_end]);
-                if all_events.len() < 80 {
+                if recent_events.len() < 64 {
                     let comm_end = ev
                         .comm
                         .iter()
                         .position(|&b| b == 0)
                         .unwrap_or(ev.comm.len());
                     let comm_str = String::from_utf8_lossy(&ev.comm[..comm_end]);
-                    all_events.push(format!(
-                        "kind={} pid={} ppid={} flags=0x{:x} comm={:?} path_len={} path={:?}",
-                        ev.kind, ev.pid, ev.ppid, ev.flags, comm_str, ev.path_len, path_str
+                    recent_events.push(format!(
+                        "kind={} pid={} ppid={} flags=0x{:x} comm={:?} path={:?}",
+                        ev.kind, ev.pid, ev.ppid, ev.flags, comm_str, path_str
                     ));
                 }
                 match EventKind::from_u32(ev.kind) {
-                    Some(EventKind::Exec)
-                        if path_str.contains("/sh")
-                            || path_str.contains("/true")
-                            || path_str.contains("taskset")
-                            || child_pids.contains(&ev.pid) =>
-                    {
-                        saw_exec = true;
-                    }
-                    Some(EventKind::FileIntegrity) if path_str.starts_with(&fim_dir) => {
-                        saw_fim = true;
-                        for (i, slot) in saw_fim_per_child.iter_mut().enumerate() {
-                            if path_str.contains(&format!("probe-test-{i}.txt")) {
-                                *slot = true;
+                    Some(EventKind::Exec) => {
+                        for (i, &(_, cpid)) in child_pids.iter().enumerate() {
+                            if ev.pid == cpid || ev.ppid == cpid {
+                                saw_exec_cpu[i] = true;
                             }
                         }
                     }
-                    Some(EventKind::ProcessFork) => {
-                        saw_fork = true;
+                    Some(EventKind::FileIntegrity) if path_str.starts_with(&fim_dir) => {
+                        for (i, &(cpu, _)) in child_pids.iter().enumerate() {
+                            if path_str.contains(&format!("probe-cpu{cpu}.txt")) {
+                                saw_fim_cpu[i] = true;
+                            }
+                        }
+                    }
+                    Some(EventKind::ProcessFork)
+                        if ev.ppid != 0 && child_pids.iter().any(|&(_, cpid)| ev.ppid == cpid) =>
+                    {
+                        saw_fork_with_ppid = true;
                     }
                     _ => {}
                 }
@@ -718,41 +721,41 @@ fn ebpf_probe_loader_attaches() {
         }
 
         let snap = stats.snapshot()?;
-        eprintln!(
-            "ebpf_it diagnostics: self_pid={} child_pids={:?} emitted={} dropped={} drained={} by_kind={:?} saw_exec={} saw_fim={} saw_fim_per_child={:?} saw_fork={}",
-            std::process::id(),
-            child_pids,
-            snap.events_emitted,
-            snap.events_dropped,
-            total_drained,
-            by_kind,
-            saw_exec,
-            saw_fim,
-            saw_fim_per_child,
-            saw_fork,
-        );
-        for line in &all_events {
-            eprintln!("  ev: {line}");
-        }
-        if !saw_exec || !saw_fim {
-            if let Ok(out) = std::process::Command::new("dmesg").args(["-T"]).output() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let tail: Vec<&str> = s.lines().rev().take(20).collect();
-                eprintln!("dmesg tail:");
-                for l in tail.into_iter().rev() {
-                    eprintln!("  {l}");
-                }
+        if !all_satisfied(&saw_exec_cpu, &saw_fim_cpu, saw_fork_with_ppid) {
+            eprintln!(
+                "ebpf_it diagnostics: self_pid={} child_pids={:?} emitted={} dropped={} drained={} by_kind={:?} saw_exec_cpu={:?} saw_fim_cpu={:?} saw_fork_with_ppid={}",
+                std::process::id(),
+                child_pids,
+                snap.events_emitted,
+                snap.events_dropped,
+                total_drained,
+                by_kind,
+                saw_exec_cpu,
+                saw_fim_cpu,
+                saw_fork_with_ppid,
+            );
+            for line in &recent_events {
+                eprintln!("  ev: {line}");
             }
         }
         assert!(
             snap.events_emitted > 0,
             "expected kernel STATS events_emitted > 0"
         );
-        assert!(saw_exec, "expected live Exec event from child {child_pid}");
         assert!(
-            saw_fim,
-            "expected live FileIntegrity event from write under {fim_dir}"
+            saw_fork_with_ppid,
+            "expected live ProcessFork event with non-zero parent PID from child shell"
         );
+        for (i, &(cpu, _)) in child_pids.iter().enumerate() {
+            assert!(
+                saw_exec_cpu[i],
+                "expected live Exec event on cpu {cpu} (saw_exec_cpu={saw_exec_cpu:?})"
+            );
+            assert!(
+                saw_fim_cpu[i],
+                "expected live FileIntegrity event on cpu {cpu} under {fim_dir} (saw_fim_cpu={saw_fim_cpu:?})"
+            );
+        }
         Ok(())
     })();
 

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::Path;
 
 use anyhow::Context as _;
@@ -16,10 +17,38 @@ use sentinel_common::{
 const BTF_VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 /// Linux `BPF_NOEXIST` flag for `bpf_map_update_elem`: only insert if key does not yet exist.
 const BPF_NOEXIST: u64 = 1;
+/// Linux `PERF_TYPE_TRACEPOINT` from `<linux/perf_event.h>`.
+const PERF_TYPE_TRACEPOINT: u32 = 2;
+/// Linux `PERF_ATTR_SIZE_VER0` (64 bytes, ABI-stable across Linux 2.6.31–7.x on x86_64/aarch64).
+const PERF_ATTR_SIZE_VER0: u32 = 64;
+/// Linux `PERF_FLAG_FD_CLOEXEC` from `<linux/perf_event.h>`.
+const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
+
+#[repr(C)]
+struct PerfEventAttrV0 {
+    type_: u32,
+    size: u32,
+    config: u64,
+    _rest: [u64; 6],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PerfEventAttrV0>() == PERF_ATTR_SIZE_VER0 as usize);
+};
 
 pub struct ProbeLoader {
     ebpf: Ebpf,
     attached: bool,
+    /// Per-CPU `perf_event` guards for faultable (`__data_loc`) syscall tracepoints on CPUs != 0.
+    ///
+    /// On Linux 7.0-stable kernels carrying the `perf_syscall_enter` stale-head backport
+    /// (`2c2b322acd` without `57918341dd`), `perf_syscall_enter` checks
+    /// `hlist_empty(this_cpu_ptr(perf_events))` before `perf_call_bpf_enter()`. Because
+    /// `aya::programs::TracePoint::attach` opens a single `perf_event` on CPU 0, syscalls on
+    /// CPUs 1..N-1 would otherwise be silently skipped. Opening a lightweight non-sampling
+    /// `perf_event` on each online CPU != 0 keeps `perf_events` non-empty across all cores while
+    /// the BPF program remains attached once globally (and returns `0`, skipping perf samples).
+    _perf_cpu_guards: Vec<OwnedFd>,
 }
 
 /// Handle to the per-CPU kernel telemetry stats map (`STATS`).
@@ -66,6 +95,7 @@ impl ProbeLoader {
         Ok(Self {
             ebpf,
             attached: false,
+            _perf_cpu_guards: Vec::new(),
         })
     }
 
@@ -77,64 +107,34 @@ impl ProbeLoader {
 
         // Pair sys_exit_clone BEFORE sys_enter_clone so no THREAD_CLONE_TIDS flag can ever be
         // inserted without its failed-clone cleanup handler already attached.
-        if Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_exit_clone",
-            "syscalls",
-            "sys_exit_clone",
-        )
-        .is_ok()
+        if self
+            .attach_tracepoint("sys_exit_clone", "syscalls", "sys_exit_clone")
+            .is_ok()
         {
-            if let Err(e) = Self::attach_tracepoint(
-                &mut self.ebpf,
-                "sys_enter_clone",
-                "syscalls",
-                "sys_enter_clone",
-            ) {
+            if let Err(e) = self.attach_tracepoint("sys_enter_clone", "syscalls", "sys_enter_clone")
+            {
                 log::warn!("optional tracepoint syscalls/sys_enter_clone unavailable: {e:#}");
             }
         } else {
             log::warn!("optional tracepoint syscalls/sys_exit_clone unavailable; skipping clone thread filter");
         }
 
-        if Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_exit_clone3",
-            "syscalls",
-            "sys_exit_clone3",
-        )
-        .is_ok()
+        if self
+            .attach_tracepoint("sys_exit_clone3", "syscalls", "sys_exit_clone3")
+            .is_ok()
         {
-            if let Err(e) = Self::attach_tracepoint(
-                &mut self.ebpf,
-                "sys_enter_clone3",
-                "syscalls",
-                "sys_enter_clone3",
-            ) {
+            if let Err(e) =
+                self.attach_tracepoint("sys_enter_clone3", "syscalls", "sys_enter_clone3")
+            {
                 log::warn!("optional tracepoint syscalls/sys_enter_clone3 unavailable: {e:#}");
             }
         } else {
             log::warn!("optional tracepoint syscalls/sys_exit_clone3 unavailable; skipping clone3 thread filter");
         }
 
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sched_process_fork",
-            "sched",
-            "sched_process_fork",
-        )?;
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sched_process_exec",
-            "sched",
-            "sched_process_exec",
-        )?;
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sched_process_exit",
-            "sched",
-            "sched_process_exit",
-        )?;
+        self.attach_tracepoint("sched_process_fork", "sched", "sched_process_fork")?;
+        self.attach_tracepoint("sched_process_exec", "sched", "sched_process_exec")?;
+        self.attach_tracepoint("sched_process_exit", "sched", "sched_process_exit")?;
 
         // Re-seed with BPF_NOEXIST so processes created right before sched attach aren't missed
         // while live kernel inserts are never overwritten (zombies are filtered in parse_ppid_str).
@@ -143,59 +143,28 @@ impl ProbeLoader {
         }
 
         // Attach syscall telemetry probes.
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_enter_execve",
-            "syscalls",
-            "sys_enter_execve",
-        )?;
-        if let Err(e) = Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_enter_execveat",
-            "syscalls",
-            "sys_enter_execveat",
-        ) {
+        self.attach_tracepoint("sys_enter_execve", "syscalls", "sys_enter_execve")?;
+        if let Err(e) =
+            self.attach_tracepoint("sys_enter_execveat", "syscalls", "sys_enter_execveat")
+        {
             log::warn!("optional tracepoint syscalls/sys_enter_execveat unavailable: {e:#}");
         }
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_enter_connect",
-            "syscalls",
-            "sys_enter_connect",
-        )?;
-        Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_enter_openat",
-            "syscalls",
-            "sys_enter_openat",
-        )?;
-        if let Err(e) = Self::attach_tracepoint(
-            &mut self.ebpf,
-            "sys_enter_openat2",
-            "syscalls",
-            "sys_enter_openat2",
-        ) {
+        self.attach_tracepoint("sys_enter_connect", "syscalls", "sys_enter_connect")?;
+        self.attach_tracepoint("sys_enter_openat", "syscalls", "sys_enter_openat")?;
+        if let Err(e) = self.attach_tracepoint("sys_enter_openat2", "syscalls", "sys_enter_openat2")
+        {
             log::warn!("optional tracepoint syscalls/sys_enter_openat2 unavailable: {e:#}");
         }
 
         // Legacy x86_64 open/creat syscalls (optional — absent on aarch64).
         if self.ebpf.program("sys_enter_open").is_some() {
-            if let Err(e) = Self::attach_tracepoint(
-                &mut self.ebpf,
-                "sys_enter_open",
-                "syscalls",
-                "sys_enter_open",
-            ) {
+            if let Err(e) = self.attach_tracepoint("sys_enter_open", "syscalls", "sys_enter_open") {
                 log::warn!("optional tracepoint syscalls/sys_enter_open unavailable: {e:#}");
             }
         }
         if self.ebpf.program("sys_enter_creat").is_some() {
-            if let Err(e) = Self::attach_tracepoint(
-                &mut self.ebpf,
-                "sys_enter_creat",
-                "syscalls",
-                "sys_enter_creat",
-            ) {
+            if let Err(e) = self.attach_tracepoint("sys_enter_creat", "syscalls", "sys_enter_creat")
+            {
                 log::warn!("optional tracepoint syscalls/sys_enter_creat unavailable: {e:#}");
             }
         }
@@ -205,12 +174,13 @@ impl ProbeLoader {
     }
 
     fn attach_tracepoint(
-        ebpf: &mut Ebpf,
+        &mut self,
         program: &str,
         category: &str,
         name: &str,
     ) -> anyhow::Result<()> {
-        let prog: &mut TracePoint = ebpf
+        let prog: &mut TracePoint = self
+            .ebpf
             .program_mut(program)
             .with_context(|| format!("program {program} not found"))?
             .try_into()?;
@@ -218,8 +188,53 @@ impl ProbeLoader {
             .with_context(|| format!("load tracepoint {category}/{name}"))?;
         prog.attach(category, name)
             .with_context(|| format!("attach {category}/{name}"))?;
-        log::info!("attached tracepoint {category}/{name}");
+
+        let extra_cpus = if category == "syscalls" && tracepoint_has_dataloc(category, name) {
+            self.arm_faultable_syscall_all_cpus(category, name)
+        } else {
+            0
+        };
+        if extra_cpus > 0 {
+            log::info!(
+                "attached tracepoint {category}/{name} (+{extra_cpus} per-CPU perf guards for __data_loc syscall)"
+            );
+        } else {
+            log::info!("attached tracepoint {category}/{name}");
+        }
         Ok(())
+    }
+
+    /// Open lightweight non-sampling `perf_event` guards on every online CPU != 0 for faultable
+    /// (`__data_loc`) syscall tracepoints so Linux 7.0-stable kernels dispatch BPF on all cores.
+    fn arm_faultable_syscall_all_cpus(&mut self, category: &str, name: &str) -> usize {
+        let Some(tp_id) = read_tracepoint_id(category, name) else {
+            return 0;
+        };
+        let cpus = read_online_cpus();
+        let needed_extra = cpus.iter().filter(|&&c| c != 0).count();
+        if needed_extra == 0 {
+            return 0;
+        }
+        ensure_nofile_headroom(needed_extra.saturating_mul(8));
+
+        let mut armed = 0usize;
+        for cpu in cpus {
+            if cpu == 0 {
+                continue;
+            }
+            match open_perf_tracepoint_cpu(tp_id, cpu) {
+                Ok(fd) => {
+                    self._perf_cpu_guards.push(fd);
+                    armed += 1;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "failed to open per-CPU perf guard for {category}/{name} on cpu {cpu}: {err}"
+                    );
+                }
+            }
+        }
+        armed
     }
 
     pub fn ring_buf(&mut self) -> anyhow::Result<RingBuf<MapData>> {
@@ -410,21 +425,125 @@ pub fn ensure_btf_available() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn read_tracefs_event_file(category: &str, name: &str, file: &str) -> Option<String> {
+    for base in [
+        "/sys/kernel/tracing/events",
+        "/sys/kernel/debug/tracing/events",
+    ] {
+        let path = Path::new(base).join(category).join(name).join(file);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn tracepoint_has_dataloc(category: &str, name: &str) -> bool {
+    read_tracefs_event_file(category, name, "format")
+        .is_some_and(|text| text.contains("__data_loc"))
+}
+
+fn read_tracepoint_id(category: &str, name: &str) -> Option<u32> {
+    read_tracefs_event_file(category, name, "id")?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+fn read_online_cpus() -> Vec<i32> {
+    if let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        let cpus = parse_online_cpus(&text);
+        if !cpus.is_empty() {
+            return cpus;
+        }
+    }
+    let count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    (0..count as i32).collect()
+}
+
+/// Parse Linux cpulist syntax (e.g. `"0-3"`, `"0,2-5,7\n"`) into sorted unique CPU indices.
+pub(crate) fn parse_online_cpus(text: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            if let (Ok(start), Ok(end)) =
+                (start_s.trim().parse::<i32>(), end_s.trim().parse::<i32>())
+            {
+                if start >= 0 && end >= start && (end - start) <= 65_536 {
+                    out.extend(start..=end);
+                }
+            }
+        } else if let Ok(cpu) = part.parse::<i32>() {
+            if cpu >= 0 {
+                out.push(cpu);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn open_perf_tracepoint_cpu(tp_id: u32, cpu: i32) -> std::io::Result<OwnedFd> {
+    let attr = PerfEventAttrV0 {
+        type_: PERF_TYPE_TRACEPOINT,
+        size: PERF_ATTR_SIZE_VER0,
+        config: u64::from(tp_id),
+        _rest: [0; 6],
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            &attr as *const PerfEventAttrV0,
+            -1 as libc::pid_t,
+            cpu as libc::c_int,
+            -1 as libc::c_int,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    if ret < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(ret as libc::c_int) })
+    }
+}
+
+fn ensure_nofile_headroom(extra_fds: usize) {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        return;
+    }
+    let desired = (extra_fds as libc::rlim_t).saturating_add(1024);
+    if rlim.rlim_cur < desired {
+        let target = desired.min(rlim.rlim_max).min(65_536);
+        if target > rlim.rlim_cur {
+            let next = libc::rlimit {
+                rlim_cur: target,
+                rlim_max: rlim.rlim_max,
+            };
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) };
+        }
+    }
+}
+
 fn detect_tracepoint_field_offset(
     category: &str,
     name: &str,
     field_name: &str,
     default: u16,
 ) -> u16 {
-    for base in [
-        "/sys/kernel/tracing/events",
-        "/sys/kernel/debug/tracing/events",
-    ] {
-        let path = Path::new(base).join(category).join(name).join("format");
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Some(off) = parse_tracepoint_field_offset(&text, field_name) {
-                return off;
-            }
+    if let Some(text) = read_tracefs_event_file(category, name, "format") {
+        if let Some(off) = parse_tracepoint_field_offset(&text, field_name) {
+            return off;
         }
     }
     default
@@ -592,5 +711,14 @@ format:
             Some(16)
         );
         assert_eq!(parse_tracepoint_field_offset(sched_exec, "missing"), None);
+    }
+
+    #[test]
+    fn parse_online_cpus_handles_ranges_lists_and_duplicates() {
+        assert_eq!(parse_online_cpus("0\n"), vec![0]);
+        assert_eq!(parse_online_cpus("0-3\n"), vec![0, 1, 2, 3]);
+        assert_eq!(parse_online_cpus("0,2-4,7,3"), vec![0, 2, 3, 4, 7]);
+        assert!(parse_online_cpus("").is_empty());
+        assert!(parse_online_cpus("invalid").is_empty());
     }
 }
