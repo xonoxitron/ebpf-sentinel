@@ -2,7 +2,14 @@ use anyhow::{anyhow, Context as _};
 use aya_build::Toolchain;
 
 fn main() -> anyhow::Result<()> {
-    std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap());
+    println!("cargo:rerun-if-changed=proto/sentinel.proto");
+    println!("cargo:rerun-if-changed=proto/cri/api.proto");
+    println!("cargo:rerun-if-changed=../sentinel-common/src");
+    println!("cargo:rerun-if-changed=../sentinel-ebpf/src");
+    println!("cargo:rerun-if-changed=../sentinel-ebpf/Cargo.toml");
+
+    let protoc = protoc_bin_vendored::protoc_bin_path().context("locate vendored protoc")?;
+    std::env::set_var("PROTOC", protoc);
 
     tonic_build::configure()
         .build_server(true)

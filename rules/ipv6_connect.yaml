@@ -1,7 +1,7 @@
 id: NET-IPv6-001
 title: Outbound IPv6 Connect
 description: >
-  Process initiated an outbound TCP/UDP connection over IPv6.
+  Process initiated an outbound non-loopback TCP/UDP connection over IPv6.
 severity: low
 enabled: true
 tags: [network, ipv6]
@@ -16,4 +16,8 @@ conditions:
     - field: addr_family
       op: eq
       value: 10
+    - not:
+        field: dst_addr
+        op: eq
+        value: "::1"
 actions: [alert]

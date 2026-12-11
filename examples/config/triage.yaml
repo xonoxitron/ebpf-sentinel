@@ -11,7 +11,7 @@ monitored_paths:
 sinks:
   - type: stdout
   - type: ndjson
-    path: /tmp/sentinel/triage.ndjson
+    path: /var/log/sentinel/triage.ndjson
 
 triage:
   enabled: true

@@ -14,7 +14,6 @@ if test "$(id -u)" -ne 0; then
 fi
 
 ./examples/scripts/preflight.sh
-mkdir -p /tmp/sentinel
 echo ""
 echo "==> Starting sentinel ($CONFIG)"
 exec ./target/release/sentinel --config "$CONFIG" "${EXTRA_ARGS[@]}"

@@ -12,7 +12,7 @@ monitored_paths: []
 sinks:
   - type: stdout
   - type: ndjson
-    path: /tmp/sentinel/custom-lab.ndjson
+    path: /var/log/sentinel/custom-lab.ndjson
 
 triage:
   enabled: false

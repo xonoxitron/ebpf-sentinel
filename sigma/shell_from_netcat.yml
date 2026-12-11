@@ -8,7 +8,7 @@ logsource:
 detection:
   selection:
     ParentImage|endswith: '/nc'
-    Image|endswith: 'bash'
+    Image|endswith: '/bash'
   condition: selection
 level: critical
 tags:

@@ -13,19 +13,28 @@ Other architectures will fail at eBPF compile time.
 
 ## How probes attach
 
-| Probe | Mechanism |
-|-------|-----------|
-| `sys_enter_execve`, `sys_enter_connect`, `sys_enter_openat` | Classic tracepoints with per-arch argument offsets |
-| `sched_process_fork` | BTF raw tracepoint (portable across kernels ≥ 5.5) |
-| `sched_process_exec` | Classic tracepoint offsets |
+| Probe | Mechanism | Notes |
+|-------|-----------|-------|
+| `sys_enter_execve`, `sys_enter_execveat` | Classic syscall tracepoints (`syscalls`) | Verified per-arch argument offsets (`x86_64` and `aarch64`) |
+| `sys_enter_connect` | Classic syscall tracepoint (`syscalls`) | Binary `sockaddr` reads (`AF_INET` and `AF_INET6`) via `bpf_probe_read_user_buf` |
+| `sys_enter_openat`, `sys_enter_openat2` | Classic syscall tracepoints (`syscalls`) | `openat2` attaches opportunistically on kernels ≥ 5.6; `openat2` validates `open_how` size and reads `open_how.flags` |
+| `sys_enter_open`, `sys_enter_creat` | Classic syscall tracepoints (`syscalls`, `x86_64` only) | Attached opportunistically for legacy binaries calling `open(2)`/`creat(2)` |
+| `sys_enter_clone`, `sys_exit_clone`, `sys_enter_clone3`, `sys_exit_clone3` | Classic syscall tracepoints (`syscalls`) | Distinguishes `CLONE_THREAD` worker threads from child processes so thread creation/exit never corrupts `PROCESS_TREE` |
+| `sched_process_fork`, `sched_process_exec`, `sched_process_exit` | Classic sched tracepoints (`sched`) | Stable `trace_event_raw_sched_process_*` ABI across Linux ≥ 5.8 |
 
-Syscall offsets are defined in `sentinel-ebpf/src/tracepoint_offsets.rs`. Verify against your kernel:
+Syscall and sched offsets are defined in [`sentinel-ebpf/src/tracepoint_offsets.rs`](../sentinel-ebpf/src/tracepoint_offsets.rs). Verify against your kernel:
 
 ```bash
-sudo cat /sys/kernel/debug/tracing/events/syscalls/sys_enter_connect/format
+sudo cat /sys/kernel/tracing/events/syscalls/sys_enter_connect/format
+sudo cat /sys/kernel/tracing/events/syscalls/sys_enter_openat2/format
+sudo cat /sys/kernel/tracing/events/sched/sched_process_fork/format
+sudo cat /sys/kernel/tracing/events/sched/sched_process_exec/format
 ```
 
-Connect events read `sockaddr` via `bpf_probe_read_user` (binary data, not string reads).
+## Path and FIM caveats
+
+- `openat`/`openat2` probes read the userspace `filename` string passed to the syscall. Relative paths opened against a non-`AT_FDCWD` directory file descriptor (`dirfd`) are reported as passed to the syscall and are not resolved to canonical absolute paths in the kernel; FIM `LpmTrie` prefixes match paths whose string begins with a configured monitored prefix.
+- `sys_enter_connect` reads binary `sockaddr` structs via `bpf_probe_read_user_buf` (never string helpers) and validates `addrlen` before reading `AF_INET` (≥ 16B) or `AF_INET6` (≥ 28B).
 
 ## BTF requirement
 
@@ -38,11 +47,11 @@ The userspace loader calls `ensure_btf_available()` before loading programs. If 
 
 | Symptom | Likely cause |
 |---------|----------------|
-| `kernel BTF not found` | BTF not enabled or path not mounted |
-| `attach BTF tracepoint sched_process_fork` | Kernel < 5.5 or tracing disabled |
-| Wrong connect IPs | Check sockaddr parsing; IPv4 and IPv6 (`AF_INET6`) are supported |
+| `kernel BTF not found` | BTF not enabled or `/sys/kernel/btf` not mounted |
+| `attach tracepoint sched_process_fork` | `/sys/kernel/tracing` (tracefs) not mounted or tracing disabled |
+| Wrong connect IPs | Check sockaddr parsing; IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) are supported |
 | Fork events missing | Confirm `sched_process_fork` in `/sys/kernel/tracing/events/sched/` |
 
 ## CO-RE limits
 
-Full Rust CO-RE field relocations (`bpf_core_read`) are not emitted by the Rust BPF target today. Fleet hardening uses BTF validation, BTF tracepoints where available, and centralized arch offset tables—not C-shim CO-RE for `task_struct`.
+All probes attach via classic tracepoints (`syscalls` and `sched`) with centralized per-architecture offset tables in `sentinel-ebpf/src/tracepoint_offsets.rs` rather than C-shim CO-RE `task_struct` relocations. This keeps the probes portable across Linux ≥ 5.8 (`x86_64` and `aarch64`) with zero kernel-struct layout dependencies.

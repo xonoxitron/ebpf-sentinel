@@ -13,11 +13,11 @@ make build
 echo ""
 
 echo "── 2. Rule engine (reverse shell + Sigma import)"
-cargo test --release -p sentinel --lib \
+cargo test --release -p sentinel --lib -- \
   matches_reverse_shell_pattern \
   matches_numeric_eq \
   rules::sigma::tests::translates_minimal_sigma_rule \
-  -- --nocapture
+  --nocapture
 echo ""
 
 echo "── 3. End-to-end pipeline (synthetic exec event, no kernel)"

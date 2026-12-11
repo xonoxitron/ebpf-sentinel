@@ -7,15 +7,6 @@ cd "$ROOT"
 
 fail=0
 
-check() {
-  if "$@"; then
-    echo "  OK   $*"
-  else
-    echo "  FAIL $*"
-    fail=1
-  fi
-}
-
 echo "==> ebpf-sentinel preflight"
 echo ""
 
@@ -46,8 +37,9 @@ echo "── Privileges"
 if test "$(id -u)" -eq 0; then
   echo "  OK   running as root"
 elif command -v capsh >/dev/null 2>&1; then
-  caps="$(capsh --print 2>/dev/null | tr '\n' ' ')"
-  if grep -q cap_bpf <<<"$caps" && grep -q cap_perfmon <<<"$caps"; then
+  # Inspect only the effective/current capability set, never the bounding set.
+  current_caps="$(capsh --print 2>/dev/null | awk -F= '/^Current:/{print $2}')"
+  if grep -q cap_bpf <<<"$current_caps" && grep -q cap_perfmon <<<"$current_caps"; then
     echo "  OK   CAP_BPF + CAP_PERFMON present"
   else
     echo "  WARN need root or CAP_BPF,CAP_PERFMON,CAP_SYS_ADMIN"

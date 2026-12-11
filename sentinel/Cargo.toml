@@ -1,6 +1,6 @@
 [package]
 name = "sentinel"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 default-run = "sentinel"
@@ -15,7 +15,6 @@ sentinel-common = { path = "../sentinel-common", features = ["user"] }
 anyhow = { workspace = true, default-features = true }
 async-trait = { workspace = true }
 aya = { workspace = true }
-aya-log = { workspace = true }
 chrono = { workspace = true, features = ["clock", "std"] }
 clap = { workspace = true, features = ["derive"] }
 env_logger = { workspace = true }
@@ -36,23 +35,26 @@ tokio = { workspace = true, features = [
     "sync",
     "fs",
     "io-util",
+    "time",
 ] }
-tonic = { workspace = true, features = ["transport"] }
+tonic = { workspace = true, features = ["transport", "tls-webpki-roots"] }
 regex = "1"
 prometheus = "0.13"
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = "0.5"
+memchr = "2"
+parking_lot = "0.12"
+rustc-hash = "2"
+tokio-stream = "0.1"
 
 [dev-dependencies]
 testcontainers = "0.23"
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [build-dependencies]
 anyhow = { workspace = true }
 aya-build = { workspace = true }
 cargo_metadata = { workspace = true }
-sentinel-ebpf = { path = "../sentinel-ebpf" }
 tonic-build = "0.12"
 protoc-bin-vendored = "3"
 
@@ -63,3 +65,7 @@ path = "src/main.rs"
 [[bin]]
 name = "grpc-ingest"
 path = "src/bin/grpc-ingest.rs"
+
+[[bench]]
+name = "perf"
+harness = false

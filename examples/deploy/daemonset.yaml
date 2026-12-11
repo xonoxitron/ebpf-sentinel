@@ -41,12 +41,31 @@ spec:
               containerPort: 9090
               hostPort: 9090
               protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9090
+            initialDelaySeconds: 2
+            periodSeconds: 10
           volumeMounts:
             - name: config
-              mountPath: /etc/sentinel
+              mountPath: /etc/sentinel/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: rules
+              mountPath: /etc/sentinel/rules
               readOnly: true
             - name: btf
               mountPath: /sys/kernel/btf
+              readOnly: true
+            - name: tracing
+              mountPath: /sys/kernel/tracing
               readOnly: true
             - name: cri-sock
               mountPath: /run/containerd/containerd.sock
@@ -61,9 +80,16 @@ spec:
         - name: config
           configMap:
             name: ebpf-sentinel-config
+        - name: rules
+          configMap:
+            name: ebpf-sentinel-rules
         - name: btf
           hostPath:
             path: /sys/kernel/btf
+            type: Directory
+        - name: tracing
+          hostPath:
+            path: /sys/kernel/tracing
             type: Directory
         - name: cri-sock
           hostPath:
@@ -77,9 +103,10 @@ metadata:
   namespace: kube-system
 data:
   config.yaml: |
-    host: sentinel-k8s
+    # Omit `host` so each DaemonSet pod auto-detects its Kubernetes node hostname.
+    emit_events: false
     rules_dir: /etc/sentinel/rules
-    sigma_dir: /etc/sentinel/sigma
+    sigma_dir: null
     monitored_paths:
       - /etc/passwd
       - /etc/shadow
@@ -89,6 +116,7 @@ data:
       enabled: false
     metrics:
       enabled: true
+      # Restrict access to port 9090 via NetworkPolicy or firewall rules when hostNetwork is enabled.
       listen: "0.0.0.0:9090"
     k8s:
       enabled: true
@@ -98,3 +126,27 @@ data:
       default:
         max_alerts: 10
         window_secs: 60
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ebpf-sentinel-rules
+  namespace: kube-system
+data:
+  writable_staging.yaml: |
+    id: T1574.006-001
+    title: Binary Executed from Writable Staging Directory
+    severity: high
+    conditions:
+      all:
+        - field: kind
+          op: eq
+          value: exec
+        - any:
+            - field: path
+              op: prefix
+              value: /tmp/
+            - field: path
+              op: prefix
+              value: /dev/shm/
+    actions: [alert]

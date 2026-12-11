@@ -12,7 +12,7 @@ monitored_paths:
 sinks:
   - type: stdout
   - type: ndjson
-    path: /tmp/sentinel/fim-lab.ndjson
+    path: /var/log/sentinel/fim-lab.ndjson
 
 triage:
   enabled: false

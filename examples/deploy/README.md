@@ -2,17 +2,21 @@
 
 ## systemd (bare metal / VM)
 
+Build the release binaries first, then install only the binaries, rules, and config:
+
 ```bash
-sudo mkdir -p /opt/ebpf-sentinel /etc/ebpf-sentinel
-sudo cp -r . /opt/ebpf-sentinel/
-sudo cp config/sentinel.yaml /etc/ebpf-sentinel/
-sudo cp examples/deploy/sentinel.service /etc/systemd/system/
+make build
+sudo mkdir -p /opt/ebpf-sentinel/bin /etc/ebpf-sentinel
+sudo install -m 0755 target/release/sentinel target/release/grpc-ingest /opt/ebpf-sentinel/bin/
+sudo cp -r rules sigma /opt/ebpf-sentinel/
+sudo install -m 0640 config/sentinel.yaml /etc/ebpf-sentinel/sentinel.yaml
+sudo install -m 0644 examples/deploy/sentinel.service /etc/systemd/system/sentinel.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now ebpf-sentinel
-sudo journalctl -u ebpf-sentinel -f
+sudo systemctl enable --now sentinel
+sudo journalctl -u sentinel -f
 ```
 
-Optional environment file `/etc/ebpf-sentinel/env`:
+Optional environment file `/etc/ebpf-sentinel/env` (`chmod 0600`):
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...

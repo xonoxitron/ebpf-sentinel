@@ -25,6 +25,10 @@ message Event {
   string pod_image = 20;
 }
 
+message EventBatch {
+  repeated Event events = 1;
+}
+
 message MitreAttack {
   string tactic = 1;
   string technique = 2;
@@ -59,5 +63,8 @@ message StreamAck {
 
 service SentinelIngest {
   rpc PublishEvent(Event) returns (StreamAck);
+  rpc PublishEventBatch(EventBatch) returns (StreamAck);
+  rpc StreamEvents(stream Event) returns (StreamAck);
   rpc PublishAlert(Alert) returns (StreamAck);
+  rpc StreamAlerts(stream Alert) returns (StreamAck);
 }

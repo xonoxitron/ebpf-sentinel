@@ -1,15 +1,15 @@
 [package]
 name = "sentinel-ebpf"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 sentinel-common = { path = "../sentinel-common" }
 aya-ebpf = { workspace = true }
-aya-log-ebpf = { workspace = true }
 
-[build-dependencies]
-which = { workspace = true }
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bpf_target_arch, values("x86_64", "aarch64"))'] }
 
 [[bin]]
 name = "sentinel"

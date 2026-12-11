@@ -1,5 +1,6 @@
-# Alerts-only: suppress raw telemetry noise on stdout/NDJSON.
+# Alerts-only: suppress raw telemetry noise on stdout/NDJSON (also available via --no-emit-events).
 host: sentinel-alerts-only
+emit_events: false
 
 rules_dir: rules
 sigma_dir: sigma
@@ -11,7 +12,7 @@ monitored_paths:
 sinks:
   - type: stdout
   - type: ndjson
-    path: /tmp/sentinel/alerts-only.ndjson
+    path: /var/log/sentinel/alerts-only.ndjson
 
 triage:
   enabled: false

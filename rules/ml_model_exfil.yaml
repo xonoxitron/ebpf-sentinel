@@ -16,8 +16,8 @@ conditions:
       value: open
     - field: path
       op: matches
-      value: ".*/(checkpoints|weights|models)/.*"
+      value: "(^|/)(checkpoints|weights|models)/"
     - field: comm
       op: matches
-      value: "^(curl|wget|scp|rsync|aws|gcloud)$"
+      value: "^(curl|wget|scp|sftp|rsync|rclone|aws|gcloud|gsutil|azcopy)$"
 actions: [alert, triage]

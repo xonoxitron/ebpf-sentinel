@@ -1,8 +1,8 @@
 id: T1059.004-001
 title: Interactive Shell Spawned by Network Utility
 description: >
-  An interactive shell was spawned directly by a known network utility,
-  consistent with reverse shell establishment after initial access.
+  An interactive shell was spawned directly by a known network utility or
+  scripting runtime, consistent with reverse shell establishment after initial access.
 severity: critical
 enabled: true
 tags: [execution, reverse-shell, network]
@@ -19,5 +19,5 @@ conditions:
       value: "^(bash|sh|zsh|dash|fish)$"
     - field: parent_comm
       op: matches
-      value: "^(nc|ncat|socat|python3?|perl|ruby|php|curl)$"
+      value: "^(nc(\\.[a-z0-9]+)?|ncat|netcat|socat|python3?(\\.[0-9]+)?|perl|ruby[0-9.]*|php[0-9.]*|curl)$"
 actions: [alert, triage]

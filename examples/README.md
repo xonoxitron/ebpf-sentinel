@@ -52,7 +52,7 @@ make build
 ./examples/triggers/writable-staging.sh   # T1574.006-001
 ```
 
-Alerts appear on **stderr** (stdout sink). NDJSON: `/tmp/sentinel/events.ndjson`.
+Alerts appear on **stderr** (stdout sink). Default NDJSON log: `/var/log/sentinel/events.ndjson`.
 
 ---
 
@@ -151,5 +151,5 @@ Rules with `actions: [alert, triage]` include a `triage` object on alert export.
 ```bash
 make demo        # rule-engine demo (no root)
 make preflight   # BTF + binary checks
-make triggers    # run writable-staging trigger
+make triggers    # run all bundled detection triggers (examples/triggers/all-bundled.sh)
 ```

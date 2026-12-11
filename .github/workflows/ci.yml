@@ -21,26 +21,43 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
-          components: rust-src
+          components: rust-src, clippy
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
+      - name: Compute rustc cache key
+        id: rustc-ver
+        run: echo "ver=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install bpf-linker
-        run: cargo install bpf-linker
+      - name: Cache bpf-linker
+        id: cache-bpf-linker
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bpf-linker
+          key: ${{ runner.os }}-bpf-linker-v2-${{ steps.rustc-ver.outputs.ver }}
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev
 
+      - name: Install bpf-linker
+        if: steps.cache-bpf-linker.outputs.cache-hit != 'true'
+        run: cargo install bpf-linker
+
       - name: Build release
         run: cargo build --release -p sentinel --bin sentinel --bin grpc-ingest
 
-      - name: Run unit tests
-        run: cargo test --release -p sentinel --lib -p sentinel-common
+      - name: Run unit & binary tests
+        run: |
+          cargo test --release -p sentinel --lib --bins
+          cargo test --release -p sentinel-common
+
+      - name: Clippy (strict)
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Rustfmt
         run: cargo +stable fmt --all -- --check
@@ -59,17 +76,28 @@ jobs:
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Compute rustc cache key
+        id: rustc-ver
+        run: echo "ver=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install bpf-linker
-        run: cargo install bpf-linker
+      - name: Cache bpf-linker
+        id: cache-bpf-linker
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bpf-linker
+          key: ${{ runner.os }}-bpf-linker-v2-${{ steps.rustc-ver.outputs.ver }}
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libelf-dev jq
 
-      - name: Build integration tests
-        run: cargo test --release -p sentinel --test integration --no-run
+      - name: Install bpf-linker
+        if: steps.cache-bpf-linker.outputs.cache-hit != 'true'
+        run: cargo install bpf-linker
 
       - name: Integration tests (userspace)
         run: cargo test --release -p sentinel --test integration
@@ -78,9 +106,10 @@ jobs:
         env:
           CI: true
         run: |
-          sudo sysctl -w kernel.perf_event_paranoid=1
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
           sudo mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
-          BIN="$(find target/release/deps -maxdepth 1 -type f -name 'integration-*' -executable -print -quit)"
+          BIN="$(cargo test --release -p sentinel --test integration --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "integration") | .executable' | tail -n 1)"
           test -n "${BIN}" && test -f "${BIN}"
           echo "Running ${BIN} as root"
           sudo env CI=true "${BIN}" ebpf_probe_loader_attaches --ignored --exact --test-threads=1 --nocapture

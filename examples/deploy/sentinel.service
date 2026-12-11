@@ -8,15 +8,16 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/ebpf-sentinel
 EnvironmentFile=-/etc/ebpf-sentinel/env
-ExecStart=/opt/ebpf-sentinel/target/release/sentinel --config /etc/ebpf-sentinel/sentinel.yaml
+ExecStart=/opt/ebpf-sentinel/bin/sentinel --config /etc/ebpf-sentinel/sentinel.yaml
 Restart=on-failure
 RestartSec=5
 LimitMEMLOCK=infinity
+LogsDirectory=sentinel
+LogsDirectoryMode=0750
 
-# Required for eBPF load and tracepoint attach
-AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
-NoNewPrivileges=false
+# Required for eBPF load, tracepoint attach, and memlock rlimit management
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

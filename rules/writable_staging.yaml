@@ -14,7 +14,17 @@ conditions:
     - field: kind
       op: eq
       value: exec
-    - field: path
-      op: matches
-      value: "^(/tmp/|/dev/shm/).*"
+    - any:
+        - field: path
+          op: prefix
+          value: /tmp/
+        - field: path
+          op: prefix
+          value: /var/tmp/
+        - field: path
+          op: prefix
+          value: /dev/shm/
+        - field: path
+          op: prefix
+          value: /run/shm/
 actions: [alert, triage]
